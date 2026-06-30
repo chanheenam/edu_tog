@@ -1,3 +1,19 @@
-# Created by .ignore support plugin (hsz.mobi)
+# IDE / Jupyter
 .idea
 .ipynb_checkpoints
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyc
+
+# Virtual environment
+.venv/
+venv/
+
+# Model weights (too large for GitHub; download separately)
+model_weights/
+*.pth
+*.h5
+*.pkl
+*.ckpt

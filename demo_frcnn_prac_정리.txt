@@ -1,0 +1,600 @@
+================================================================================
+  demo_frcnn_prac.ipynb 정리 문서
+  TOG(Adversarial Objectness Gradient) 공격 on Faster R-CNN (VGG16)
+================================================================================
+
+1. 노트북 개요
+--------------------------------------------------------------------------------
+이 노트북은 객체 탐지 모델 Faster R-CNN(FRCNN)에 TOG 공격을 적용하는 실습용
+자료이다. Faster R-CNN은 2단계(two-phase) 탐지기로, Region Proposal Network
+(RPN)이 후보 영역을 제안하고 RoI Head가 클래스와 박스를 예측한다.
+
+백본: VGG16
+데이터셋 기준 클래스: PASCAL VOC 20종 (aeroplane, bicycle, ..., tvmonitor)
+입력 이미지 크기: 600 x 600 (letterbox padding)
+
+노트북의 전체 흐름:
+  환경 준비 → 탐지기 로드 → 공격 하이퍼파라미터 설정 → 정상 이미지 탐지
+  → 4종 TOG 공격 수행 및 결과 시각화
+
+
+2. 사전 준비 사항
+--------------------------------------------------------------------------------
+[필수 파일]
+  - model_weights/FRCNN.pth
+    공식 다운로드: https://github.com/git-disl/TOG/releases/download/pm-v1.0/FRCNN.pth
+  - 공격 대상 이미지 (기본값: ./assets/example_1.jpg)
+
+[필수 패키지] (노트북 설치 셀)
+  Pillow, numpy, matplotlib, easydict, scikit-image, tensorboardX,
+  torch, torchvision, cupy-cuda12x (CUDA 11이면 cupy-cuda11x)
+
+[권장 환경]
+  - GPU + CUDA (FRCNN 추론 및 CuPy 기반 NMS 사용)
+  - 프로젝트 루트(TOG/)를 작업 디렉터리로 설정
+  - 가상환경(.venv) 커널 사용 권장
+
+
+3. 섹션별 상세 설명
+--------------------------------------------------------------------------------
+
+3.1 Preparation of Victim Detector (피해자 탐지기 준비)
+--------------------------------------------------------------------------------
+
+[셀 1] 패키지 설치
+  !{sys.executable} -m pip install ...
+  - 현재 노트북 커널의 Python에 직접 설치
+  - --no-cache-dir: pip 캐시 해시 오류 방지
+
+[셀 2] 모듈 import
+  from dataset_utils.preprocessing import letterbox_image_padded
+  from misc_utils.visualization import visualize_detections
+  from models.frcnn import FRCNN
+  from tog.attacks import *
+
+  주요 모듈 역할:
+    letterbox_image_padded : 이미지를 600x600에 맞추되 비율 유지(padding)
+    visualize_detections   : 탐지 결과를 박스와 라벨로 시각화
+    FRCNN                  : TOG 공격 대상 래퍼 모델
+    tog.attacks            : TOG 공격 함수 4종
+
+[셀 3] 모델 로드
+  device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+  detector = FRCNN().to(device).load(weights, load_optimizer=False)
+
+  - importlib.reload: 코드 수정 후 커널 재시작 없이 반영
+  - load_optimizer=False: 추론만 하므로 optimizer 상태는 불필요
+  - FRCNN.pth는 PyTorch 2.6+ 호환을 위해 weights_only=False, map_location=cpu
+    로 로드하도록 models/frcnn.py가 수정되어 있음
+
+
+3.2 Configuration of Attack Hyperparameters (공격 하이퍼파라미터)
+--------------------------------------------------------------------------------
+
+  eps      = 8 / 255.   # L-inf 공격 예산 (픽셀당 최대 perturbation)
+  eps_iter = 2 / 255.   # 한 iteration당 gradient step 크기
+  n_iter   = 10         # 반복 횟수
+
+  의미:
+    - eps가 클수록 원본과 차이가 커지지만 공격 성공률이 올라갈 수 있음
+    - eps_iter는 FGSM/BIM 스타일 업데이트의 학습률 역할
+    - n_iter는 같은 예산(eps) 안에서 perturbation을 다듬는 반복 횟수
+
+
+3.3 정상 이미지 탐지 (Baseline)
+--------------------------------------------------------------------------------
+
+  fpath = './assets/example_1.jpg'
+  input_img = Image.open(fpath)
+  x_query, x_meta = letterbox_image_padded(input_img, size=detector.model_img_size)
+  detections_query = detector.detect(x_query, conf_threshold=0.70)
+  visualize_detections(...)
+
+  x_query       : [0,1] 범위의 numpy 배열, shape (1, H, W, 3)
+  detections_query : 탐지 결과 배열
+                     각 행 = (class_id, confidence, xmin, ymin, xmax, ymax)
+  이후 모든 공격은 x_query를 기준으로 adversarial example을 생성한다.
+
+
+3.4 TOG 공격 4종
+--------------------------------------------------------------------------------
+
+TOG 공격의 공통 알고리즘 (tog/attacks.py):
+  1) [-eps, eps] 범위의 랜덤 노이즈 eta로 초기화
+  2) n_iter번 반복:
+       a) victim 모델에서 objectness gradient 계산
+       b) signed gradient 방향으로 x_adv 업데이트 (x_adv -= eps_iter * sign(grad))
+       c) perturbation을 [-eps, eps]로 clip
+       d) 픽셀값을 [0, 1]로 clip
+  3) 최종 x_adv 반환
+
+즉, PGD(Projected Gradient Descent)와 유사한 iterative L-inf 공격이다.
+차이점은 gradient가 분류 loss가 아니라 "objectness" 관련 loss에서 나온다는 것.
+
+
+(1) TOG-untargeted (비표적 공격)
+--------------------------------------------------------------------------------
+  함수: tog_untargeted(victim, x_query, ...)
+
+  목적:
+    탐지 결과를 무작위로 망가뜨림 (vanishing/fabrication/mislabeling 중 무엇이든)
+
+  동작:
+    1) 정상 이미지 x_query에 대한 detections_query를 먼저 구함
+    2) compute_object_untargeted_gradient(x_adv, detections_query)로 gradient 계산
+    3) 기존 탐지를 유지하려는 방향의 반대로 perturbation 추가
+
+  성공 기준:
+    원래 탐지와 다른 결과가 나오면 성공 (구체적 목표 없음)
+
+
+(2) TOG-vanishing (소실 공격)
+--------------------------------------------------------------------------------
+  함수: tog_vanishing(victim, x_query, ...)
+
+  목적:
+    객체 탐지를 제거 → False Negative 증가
+    (의료 영상 등에서 "놓치면 안 되는 객체"를 숨기는 공격)
+
+  동작:
+    compute_object_vanishing_gradient(x_adv) 사용
+    → RPN/ROI의 objectness(confidence) loss를 높이는 방향의 gradient
+    → gradient 반대 방향으로 업데이트하여 탐지 confidence를 낮춤
+
+  기대 결과:
+    공격 전에는 보이던 bounding box가 사라지거나 confidence가 임계값 이하로 떨어짐
+
+
+(3) TOG-fabrication (조작/허위 탐지 공격)
+--------------------------------------------------------------------------------
+  함수: tog_fabrication(victim, x_query, ...)
+
+  목적:
+    실제로 없는 객체를 탐지하게 함 → False Positive 증가
+
+  동작:
+    compute_object_fabrication_gradient(x_adv) 사용
+    → vanishing과 유사한 loss이지만, encoded label의 object mask를 1로 설정하여
+      "객체가 있다"고 속이는 방향으로 gradient 계산
+
+  기대 결과:
+    원본에 없던 bounding box가 새로 나타남
+
+  ※ 노트북 주석: "안 어려우면 문제로" → 실습 과제용으로 남겨둔 표시
+
+
+(4) TOG-mislabeling (오분류 공격)
+--------------------------------------------------------------------------------
+  함수:
+    tog_mislabeling(victim, x_query, target='ml', ...)  # Most-Likely
+    tog_mislabeling(victim, x_query, target='ll', ...)  # Least-Likely
+
+  목적:
+    bounding box 위치는 유지하되 클래스 라벨만 바꿈
+    (예: stop sign → umbrella, 자율주행 안전에 치명적)
+
+  동작:
+    1) detections_query에서 공격 대상 탐지를 선정
+    2) generate_attack_targets()로 목표 라벨 생성
+       - 'ml': 모델이 예측한 두 번째로 높은 확률의 클래스
+       - 'll': 가장 낮은 확률의 클래스
+    3) compute_object_mislabeling_gradient()로 mislabeling loss 최대화
+
+  기대 결과:
+    박스 위치는 비슷하지만 라벨 텍스트가 바뀜
+
+
+3.5 TOG의 핵심 아이디어: Objectness Gradient란?
+--------------------------------------------------------------------------------
+
+일반 분류 모델 FGSM/PGD는 "정답 클래스 확률"에 대한 loss를 최대화한다.
+
+  L_cls = CrossEntropy( f(x), y_true )
+  공격: x_adv = x + ε · sign( ∇_x L_cls )
+
+TOG는 객체 탐지기에서 "객체가 있다/없다, 어디에 있는가"를 나타내는
+**objectness 관련 loss**를 대상으로 같은 방식을 쓴다.
+
+Faster R-CNN에서 objectness는 두 곳에서 나온다:
+
+  (A) RPN (Region Proposal Network)
+      - 각 anchor마다 "객체인가/배경인가" 이진 분류 → rpn_score
+      - anchor 위치 보정 → rpn_loc
+
+  (B) RoI Head
+      - 제안된 영역(RoI)마다 클래스 분류 → roi_score
+      - RoI 박스 위치 보정 → roi_loc
+
+TOG 논문/코드에서는 이 네 가지 학습 loss를 조합해 공격 목적에 맞는
+**adversarial objectness loss**를 정의하고, 입력 이미지 x에 대해
+미분(gradient)한다.
+
+
+3.6 Forward Pass: gradient 계산 시 모델 내부에서 일어나는 일
+--------------------------------------------------------------------------------
+
+공격 시 `detector.detect()`가 아니라 `detector.forward()`가 호출된다.
+detect는 추론 전용, forward는 loss 계산 + backprop용이다.
+
+[입력 변환 과정]  (models/frcnn.py의 compute_*_gradient 공통)
+
+  1) x: numpy, shape (1, H, W, 3), 값 범위 [0, 1]
+  2) x_local = x * 255
+  3) CHW로 transpose → preprocess() (평균/정규화)
+  4) torch tensor로 변환, requires_grad=True 로 설정
+  5) GPU(.cuda())에 올림
+
+[Forward 내부 흐름]  (FRCNN.forward → FasterRCNN)
+
+  Step 1. Feature Extraction
+    x_tensor → VGG16 extractor → feature map (예: 600×600 → 37×37×512)
+
+  Step 2. RPN
+    feature map → anchor 생성
+    → rpn_loc  : 각 anchor의 박스 좌표 보정값
+    → rpn_score: 각 anchor의 객체/배경 점수 (2-class)
+    → rois     : NMS 후 상위 proposal boxes
+
+  Step 3. Anchor / Proposal Target 생성
+    공격자가 넘긴 bboxes, labels를 "정답(GT)"처럼 사용
+    → gt_rpn_label, gt_rpn_loc  (RPN 학습 타깃)
+    → gt_roi_label, gt_roi_loc  (RoI Head 학습 타깃)
+
+    ※ 여기서 중요: detections에서 뽑은 박스/라벨을 GT로 쓰므로,
+      "현재 탐지 결과를 유지하려면 loss가 작아야 한다"는 구조가 됨.
+
+  Step 4. RoI Head
+    sample_roi에 대해 roi_cls_loc, roi_score 예측
+
+  Step 5. Loss 계산 (4개 기본 loss + 4개 TOG loss)
+
+    [기본 Faster R-CNN 학습 loss]
+    rpn_loc_loss  = SmoothL1(rpn_loc,  gt_rpn_loc)   # RPN 박스 위치
+    rpn_cls_loss  = CrossEntropy(rpn_score, gt_rpn_label)  # RPN 객체/배경
+    roi_loc_loss  = SmoothL1(roi_loc,  gt_roi_loc)    # RoI 박스 위치
+    roi_cls_loss  = CrossEntropy(roi_score, gt_roi_label)  # RoI 클래스
+
+    [TOG adversarial loss — models/frcnn.py 252~257행]
+    object_untargeted_loss  = -(rpn_loc + rpn_cls + roi_loc + roi_cls)
+    object_vanishing_loss   = CE(rpn_score, 0) + CE(roi_score, 0)
+    object_fabrication_loss = CE(rpn_score, 1) - CE(roi_score, argmax)
+    object_mislabeling_loss = -object_untargeted_loss
+
+[Backward]
+
+  선택된 TOG loss에 대해 .backward() 호출
+  → x_tensor.grad 에 ∂loss/∂x 가 저장됨
+  → numpy (1,H,W,3) 형태로 반환 → tog/attacks.py에서 사용
+
+
+3.7 공격 유형별 loss와 gradient 계산 (코드 대응)
+--------------------------------------------------------------------------------
+
+────────────────────────────────────────────────────────────
+(1) TOG-untargeted
+────────────────────────────────────────────────────────────
+
+[호출]
+  grad = detector.compute_object_untargeted_gradient(x_adv, detections_query)
+
+[detections_query 준비]
+  공격 시작 전 x_query에 대해 detect() 1회 실행
+  detections_query 각 행:
+    (class_id, confidence, logit_0, ..., logit_20, xmin, ymin, xmax, ymax)
+  → gradient 계산 시 class_id와 bbox 좌표만 GT로 사용
+
+[loss]
+  object_untargeted_loss = -(rpn_loc_loss + rpn_cls_loss
+                             + roi_loc_loss + roi_cls_loss)
+
+[의미]
+  정상 탐지 결과를 "정답"으로 두고, 모델이 그 탐지를 잘 재현하도록
+  학습할 때 쓰는 loss의 **부호를 뒤집음(음수)**.
+  → gradient ascent 방향 = 탐지 성능을 **악화**시키는 방향
+
+[backward]
+  detections가 있으면 → object_untargeted_loss.backward()
+  detections가 없으면 → object_fabrication_loss.backward() (대체)
+
+[공격 업데이트]
+  x_adv -= eps_iter * sign(grad)
+  ※ loss를 **최대화**하려면 +방향이 맞지만, 코드는 loss=-(학습loss)이므로
+    backward() 결과에 대해 -= 를 쓰면 실질적으로 adversarial 방향으로 감.
+
+
+────────────────────────────────────────────────────────────
+(2) TOG-vanishing
+────────────────────────────────────────────────────────────
+
+[호출]
+  grad = detector.compute_object_vanishing_gradient(x_adv)
+
+[GT 설정]
+  _bboxes = zeros(1,1,4)   # 빈 박스
+  _labels = zeros(1,1)     # 라벨 0 (배경/없음)
+
+[loss]
+  object_vanishing_loss = CrossEntropy(rpn_score, 0)
+                        + CrossEntropy(roi_score, 0)
+
+[의미]
+  RPN과 RoI Head 모두에게 "여기 객체 없음(클래스 0)"이라고 강요.
+  이 loss를 최소화하는 방향의 반대(코드에서 -=)로 가면
+  → 모델이 객체를 탐지하지 못하게 perturbation이 쌓임
+
+[기대 효과]
+  confidence가 임계값(0.70) 아래로 떨어져 박스가 사라짐
+
+
+────────────────────────────────────────────────────────────
+(3) TOG-fabrication
+────────────────────────────────────────────────────────────
+
+[호출]
+  grad = detector.compute_object_fabrication_gradient(x_adv)
+
+[GT 설정]
+  vanishing과 동일하게 빈 bboxes/labels (zeros)
+
+[loss]
+  object_fabrication_loss = CrossEntropy(rpn_score, 1)      # RPN: "객체 있음"
+                          - CrossEntropy(roi_score, argmax) # RoI: 확신 높은 클래스
+
+[의미]
+  RPN에는 "객체가 있다(1)"고 속이고,
+  RoI Head에는 이미 예측한 클래스에 대한 확신을 더 높이도록 유도.
+  → 실제 없는 영역에 proposal이 생기고, 허위 탐지(FP)가 늘어남
+
+[노트북 실습]
+  "안 어려우면 문제로" — vanishing과 대비되는 공격으로 직접 실험 권장
+
+
+────────────────────────────────────────────────────────────
+(4) TOG-mislabeling (ML / LL)
+────────────────────────────────────────────────────────────
+
+[사전 준비 — 공격 루프 밖에서 1회]
+  detections_query = detector.detect(x_query)
+  detections_target = generate_attack_targets(
+      detections_query, mode='ml' 또는 'll', confidence_threshold=0.70)
+
+[generate_attack_targets 동작]  (attack_utils/target_utils.py)
+
+  detections 형식: [class_id, conf, logit..., xmin, ymin, xmax, ymax]
+
+  mode='ml' (Most-Likely):
+    softmax(logits) > 0.70 인 클래스는 제외 (이미 확신 높은 클래스)
+    background(index 0)도 제외
+    남은 logits 중 argmax → 공격 목표 클래스
+
+  mode='ll' (Least-Likely):
+    background(index 0)를 inf로 제외
+    logits 중 argmin → 가장 말이 안 되는 클래스를 목표로 설정
+
+  결과 detections_target:
+    원래 bbox/conf/logit은 유지, class_id만 목표 클래스로 교체
+
+[호출 — 매 iteration]
+  grad = detector.compute_object_mislabeling_gradient(x_adv, detections_target)
+
+[loss]
+  object_mislabeling_loss = -object_untargeted_loss
+  = +(rpn_loc + rpn_cls + roi_loc + roi_cls)
+  단, GT label은 detections_target의 **조작된 class_id**
+
+[의미]
+  박스 위치는 그대로 두고, 클래스만 target으로 바꾸도록
+  모델을 속이는 perturbation을 학습
+
+[ML vs LL]
+  ML: 그나마 그럴듯한 오분류 (2번째로 높은 확률 클래스)
+  LL: 가장 터무니없는 오분류 (가장 낮은 확률 클래스)
+
+
+3.8 공격 반복 알고리즘 상세 (tog/attacks.py)
+--------------------------------------------------------------------------------
+
+모든 TOG 공격 함수는 동일한 PGD-style 루프를 따른다.
+
+  입력: x_query (원본), eps, eps_iter, n_iter
+
+  [초기화]
+    η ~ Uniform(-ε, ε)          # 랜덤 시작점 (PGD의 random restart)
+    x_adv = clip(x_query + η, 0, 1)
+
+  [반복 t = 1 .. n_iter]
+    ① g = compute_object_*_gradient(x_adv, ...)   # ∂L/∂x, shape (1,H,W,3)
+    ② x_adv = x_adv - ε_iter · sign(g)            # signed gradient step
+    ③ η = clip(x_adv - x_query, -ε, ε)          # L∞ 예산 투영(projection)
+    ④ x_adv = clip(x_query + η, 0, 1)           # 유효 픽셀 범위 [0,1]
+
+  [반환]
+    x_adv  (원본과 최대 ε만큼만 다른 adversarial image)
+
+[수식으로 정리]
+
+  η^(0) ~ U(-ε, ε)
+  x^(0) = Π_[0,1](x + η^(0))
+
+  x^(t+1) = Π_[0,1]( x + Π_{‖η‖∞≤ε}( x^(t) - ε_iter · sign(∇_x L(x^(t))) ) )
+
+  여기서 Π는 clipping(투영), L은 공격 유형별 objectness loss.
+
+[하이퍼파라미터 역할 — eps=8/255, eps_iter=2/255, n_iter=10 예시]
+
+  ε = 8/255 ≈ 0.031
+    → 각 픽셀 채널이 원본 대비 최대 ±0.031까지만 변할 수 있음
+    → 사람 눈에는 거의 안 보이는 수준의 perturbation
+
+  ε_iter = 2/255
+    → 한 step당 이동량. 10번 반복하면 최대 20/255까지 갈 수 있지만
+       ③번 L∞ clip이 ε=8/255로 제한
+
+  n_iter = 10
+    → gradient 방향을 10번 정교하게 따라감 (1-step FGSM보다 강한 공격)
+
+
+3.9 detect() vs forward() — 왜 두 경로가 다른가?
+--------------------------------------------------------------------------------
+
+  detect(x)  [추론]
+    - numpy in → numpy out
+    - faster_rcnn.predict() 사용
+    - NMS, confidence threshold 적용
+    - gradient 계산 없음 (no_grad 상태)
+    - 공격 **전/후 결과 확인** 및 mislabeling 타깃 생성에 사용
+
+  forward(x_tensor, bboxes, labels)  [공격용]
+    - torch tensor in, loss tuple out
+    - RPN + RoI Head 전체를 거치며 loss 계산
+    - requires_grad=True 이므로 backward 가능
+    - 공격자가 지정한 bboxes/labels를 pseudo-GT로 사용
+
+  즉, TOG 공격은:
+    "탐지 결과를 GT로 위장 → 학습 loss를 adversarial하게 변형 →
+     입력 이미지에 대한 gradient로 perturbation 누적"
+  이라는 구조이다.
+
+
+3.10 Gradient가 이미지에 미치는 경로 (직관적 설명)
+--------------------------------------------------------------------------------
+
+  x (픽셀)
+    ↓  VGG16 conv layers
+  feature map
+    ↓  RPN conv
+  rpn_score, rpn_loc  ──→ rpn_cls_loss, rpn_loc_loss
+    ↓  RoI Pooling + FC
+  roi_score, roi_loc  ──→ roi_cls_loss, roi_loc_loss
+    ↓  합쳐서 TOG loss L
+    ↓  backward()
+  ∂L/∂x  (각 픽셀을 조금 바꾸면 loss가 어떻게 변하는지)
+
+  sign(∂L/∂x)의 각 픽셀 값은 +1, 0, -1 중 하나:
+    +1이면 그 픽셀을 올리면 loss 증가 → 공격은 반대로 내림
+    -1이면 그 픽셀을 내리면 loss 증가 → 공격은 반대로 올림
+
+  수천 픽셀이 동시에 조금씩 바뀌면서,
+  RPN의 "객체 있음" 점수나 RoI의 클래스 확률이 의도한 방향으로 변한다.
+
+
+3.11 전체 파이프라인 한눈에 (예: TOG-vanishing)
+--------------------------------------------------------------------------------
+
+  [사전]
+  x_query 로드 → detect() → baseline 박스 확인
+
+  [공격 루프 — 10회]
+  ┌─────────────────────────────────────────────────────────┐
+  │ x_adv (현재 adversarial image)                          │
+  │   → preprocess → VGG16 → RPN → RoI Head                 │
+  │   → vanishing_loss = CE(rpn,"배경") + CE(roi,"배경")    │
+  │   → backward → grad (1,600,600,3)                       │
+  │   → x_adv -= eps_iter * sign(grad)                      │
+  │   → L∞ clip to x_query ± eps                           │
+  └─────────────────────────────────────────────────────────┘
+
+  [사후]
+  detect(x_adv) → 박스 사라짐 확인 → visualize_detections()
+
+
+4. Faster R-CNN 래퍼 구조 (models/frcnn.py)
+--------------------------------------------------------------------------------
+
+FRCNN 클래스는 두 가지 탐지기 래퍼를 포함한다:
+
+  FRCNN_RAP  : pytorch-faster-rcnn 기반 (VGG16, .pth 가중치)
+  FRCNN      : simple-faster-rcnn-pytorch 기반 (노트북에서 사용)
+
+노트북에서 사용하는 FRCNN의 주요 메서드:
+
+  detect(x, conf_threshold=0.70)
+    - 입력 x: [0,1] numpy, shape (1, H, W, 3)
+    - 출력: (label, conf, xmin, ymin, xmax, ymax) 배열
+
+  compute_object_vanishing_gradient(x, detections=None)
+  compute_object_fabrication_gradient(x, detections=None)
+  compute_object_mislabeling_gradient(x, detections)
+  compute_object_untargeted_gradient(x, detections)
+    - PyTorch autograd로 입력 이미지에 대한 gradient 반환
+    - TOG 공격의 핵심: 탐지기 내부 loss를 입력 픽셀에 대해 미분
+
+
+5. 실행 순서 체크리스트
+--------------------------------------------------------------------------------
+
+  [ ] 1. TOG/ 디렉터리에서 노트북 열기
+  [ ] 2. 커널: .venv (또는 패키지 설치된 환경) 선택
+  [ ] 3. 패키지 설치 셀 실행 (최초 1회)
+  [ ] 4. import 셀 실행
+  [ ] 5. model_weights/FRCNN.pth 존재 확인
+  [ ] 6. detector 로드 셀 실행
+  [ ] 7. eps, eps_iter, n_iter 설정
+  [ ] 8. example_1.jpg 로드 및 baseline 탐지 확인
+  [ ] 9. untargeted → vanishing → fabrication → mislabeling 순서로 실행
+  [ ] 10. 각 공격 전후 visualize_detections 결과 비교
+
+
+6. 자주 발생하는 오류와 원인
+--------------------------------------------------------------------------------
+
+  FileNotFoundError: model_weights/FRCNN.pth
+    → 가중치 파일 미다운로드. 공식 링크에서 받아 model_weights/에 저장
+
+  ModuleNotFoundError (PIL, cupy, tensorboardX 등)
+    → 패키지 설치 셀 미실행 또는 잘못된 커널
+
+  CUDARuntimeError / invalid device ordinal
+    → GPU 없음 또는 CuPy/CUDA 불일치. GPU 환경 확인
+
+  torch.load weights_only 오류 (PyTorch 2.6+)
+    → models/frcnn.py의 _load_checkpoint()가 weights_only=False 사용
+
+  노트북 에디터가 안 열림 (Service Worker 오류)
+    → Cursor 캐시 문제. ~/.config/Cursor/Service Worker/ 삭제 후 재시작
+
+
+7. 핵심 개념 요약
+--------------------------------------------------------------------------------
+
+  TOG = Object Detection에 특화된 adversarial attack
+        분류 모델 공격과 달리 "탐지(objectness)" 자체를 노림
+
+  Faster R-CNN = 2단계 탐지기 (RPN + RoI Head)
+                 TOG는 RPN/ROI의 objectness loss gradient를 이용
+
+  4가지 공격 유형:
+    untargeted  : 아무 방식으로나 탐지 결과를 틀리게
+    vanishing   : 객체를 못 보게 (FN)
+    fabrication : 없는 객체를 보이게 (FP)
+    mislabeling : 박스는 유지, 라벨만 변경
+
+  공격 방식: L-inf bounded iterative gradient attack (PGD 유사)
+  시각화: visualize_detections()로 공격 전후 bounding box 비교
+
+  상세 메커니즘: 섹션 3.5~3.11 참고
+    - 3.5  Objectness gradient 개념
+    - 3.6  forward() 내부 흐름 및 loss 정의
+    - 3.7  공격 유형별 loss/gradient 코드 대응
+    - 3.8  PGD 반복 알고리즘 (수식)
+    - 3.9  detect() vs forward() 차이
+    - 3.10 gradient가 픽셀까지 전파되는 경로
+    - 3.11 vanishing 공격 전체 파이프라인 예시
+
+
+8. 관련 파일 맵
+--------------------------------------------------------------------------------
+
+  demo_frcnn_prac.ipynb     : 이 실습 노트북
+  models/frcnn.py           : FRCNN 래퍼, detect(), gradient 메서드
+  frcnn_utils/model.py      : FRCNN_VGG16 아키텍처
+  frcnn_utils/faster_rcnn.py: Faster R-CNN 핵심 로직
+  tog/attacks.py            : tog_untargeted, tog_vanishing, ...
+  attack_utils/target_utils.py : mislabeling 타겟 생성
+  dataset_utils/preprocessing.py : letterbox_image_padded
+  misc_utils/visualization.py    : visualize_detections
+  assets/example_1.jpg      : 기본 테스트 이미지
+
+================================================================================
+  작성 기준: demo_frcnn_prac.ipynb 셀 구조 및 TOG 소스 코드 분석
+================================================================================

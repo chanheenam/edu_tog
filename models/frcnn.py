@@ -1,7 +1,10 @@
 import sys
 import os
-sys.path.append(os.path.abspath('/research/projects/robust-object-detection/frcnn_utils/pytorch-faster-rcnn/lib'))
-sys.path.append(os.path.abspath('/research/projects/robust-object-detection/frcnn_utils/pytorch-faster-rcnn/tools'))
+
+_FRCNN_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), '..', 'frcnn_utils', 'pytorch-faster-rcnn'))
+sys.path.append(os.path.join(_FRCNN_ROOT, 'lib'))
+sys.path.append(os.path.join(_FRCNN_ROOT, 'tools'))
 from frcnn_utils.utils.creator_tool import AnchorTargetCreator, ProposalTargetCreator
 from frcnn_utils.model import FRCNN_VGG16
 from collections import namedtuple
@@ -18,6 +21,17 @@ from model.bbox_transform import clip_boxes, bbox_transform_inv
 from nets.vgg16 import vgg16
 from model.config import cfg
 warnings.simplefilter("ignore", UserWarning)
+
+
+def _load_checkpoint(path, map_location=None):
+    """Load legacy TOG checkpoints (pickle contains numpy objects)."""
+    if map_location is None:
+        map_location = 'cpu'
+    try:
+        return t.load(path, map_location=map_location, weights_only=False)
+    except TypeError:
+        return t.load(path, map_location=map_location)
+
 
 LossTuple = namedtuple('LossTuple', ['rpn_loc_loss', 'rpn_cls_loss', 'roi_loc_loss', 'roi_cls_loss', 'total_loss',
                                      'object_untargeted_loss',
@@ -45,7 +59,7 @@ class FRCNN_RAP:
 
         # load model
         net.create_architecture(class_num, tag='default')
-        net.load_state_dict(t.load(weights, map_location=lambda storage, loc: storage))
+        net.load_state_dict(_load_checkpoint(weights, map_location=lambda storage, loc: storage))
 
         net.eval()
         if not t.cuda.is_available():
@@ -248,7 +262,7 @@ class FRCNN(nn.Module):
         return LossTuple(*losses)
 
     def load(self, path, load_optimizer=True, parse_opt=False, ):
-        state_dict = t.load(path)
+        state_dict = _load_checkpoint(path)
         if 'model' in state_dict:
             self.faster_rcnn.load_state_dict(state_dict['model'])
         else:  # legacy way, for backward compatibility

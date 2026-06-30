@@ -11,6 +11,15 @@ import warnings
 warnings.simplefilter("ignore", UserWarning)
 
 
+def _load_checkpoint(path, map_location=None):
+    if map_location is None:
+        map_location = 'cpu'
+    try:
+        return t.load(path, map_location=map_location, weights_only=False)
+    except TypeError:
+        return t.load(path, map_location=map_location)
+
+
 class FRCNN_VGG16(FasterRCNN):
     """Faster R-CNN based on VGG-16.
     For descriptions on the interface of this model, please refer to
@@ -44,7 +53,7 @@ def decompose_vgg16():
     if opt.caffe_pretrain:
         model = vgg16(pretrained=False)
         if not opt.load_path:
-            model.load_state_dict(t.load(opt.caffe_pretrain_path))
+            model.load_state_dict(_load_checkpoint(opt.caffe_pretrain_path))
     else:
         model = vgg16(not opt.load_path)
 

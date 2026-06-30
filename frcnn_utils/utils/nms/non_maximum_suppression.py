@@ -2,6 +2,7 @@ from __future__ import division
 import numpy as np
 import cupy as cp
 import torch as t
+from frcnn_utils.utils.cupy_compat import compile_kernel, memoize
 try:
     from ._nms_gpu_post import _nms_gpu_post
 except:
@@ -13,12 +14,11 @@ except:
     from ._nms_gpu_post_py import _nms_gpu_post
 
 
-@cp.util.memoize(for_each_device=True)
+@memoize(for_each_device=True)
 def _load_kernel(kernel_name, code, options=()):
     cp.cuda.runtime.free(0)
     assert isinstance(options, tuple)
-    kernel_code = cp.cuda.compile_with_cache(code, options=options)
-    return kernel_code.get_function(kernel_name)
+    return compile_kernel(kernel_name, code, options=options)
 
 
 def non_maximum_suppression(bbox, thresh, score=None,
